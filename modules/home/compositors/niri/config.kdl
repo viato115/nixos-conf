@@ -74,10 +74,10 @@ window-rule {
         off
     }
 }
-window-rule {
-    match app-id="(?i)footclient"
-    default-column-width { proportion 0.33; }
-}
+//window-rule {
+//    match app-id="(?i)footclient"
+//    default-column-width { proportion 0.33; }
+//}
 
 //// Testing square corners for the Vivaldi browser
 //window-rule {

@@ -67,7 +67,8 @@ in
 
         stop_bar() {
           if [ -n "$bar_pid" ]; then
-            kill "$bar_pid" 2>/dev/null || true
+            # Avoid waiting indefinitely if the widget does not exit.
+            kill -KILL "$bar_pid" 2>/dev/null || true
             wait "$bar_pid" 2>/dev/null || true
           fi
           if [ -n "$bar_config" ]; then
