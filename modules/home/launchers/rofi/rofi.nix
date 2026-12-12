@@ -6,7 +6,11 @@ in
 {
   programs.rofi = {
     enable = true;
-    package = pkgs.rofi;
+    package = pkgs.rofi.override {
+      rofi-unwrapped = pkgs.rofi-unwrapped.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./wayland-fade.patch ];
+      });
+    };
     theme = "${config.home.homeDirectory}/.config/rofi/themes/custom.rasi";
     settings = {
       cycle = false;
@@ -33,7 +37,9 @@ in
       text-color: @fg;
     }
     window {
+      fade-out-duration-ms: 160;
       transparency: "real";
+      fade-in-duration-ms: 160;
       width: 40%;
       border: 0px;
       border-radius: 6px;

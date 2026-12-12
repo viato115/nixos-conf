@@ -1,0 +1,229 @@
+diff --git a/include/view-internal.h b/include/view-internal.h
+index 20541ba..ef49803 100644
+--- a/include/view-internal.h
++++ b/include/view-internal.h
+@@ -97,6 +97,8 @@ struct RofiViewState {
+
+   /** Indicate view should terminate */
+   int quit;
++  /** Ignore input while the exit animation completes. */
++  gboolean closing;
+   /** Indicate if we should absorb the key release */
+   int skip_absorb;
+   /** The selected line (in the unfiltered list) */
+@@ -168,6 +170,7 @@ struct RofiViewState {
+
+ typedef struct _view_proxy {
+   void (*update)(struct RofiViewState *state, gboolean qr);
++  gboolean (*defer_finalize)(struct RofiViewState *state);
+   void (*temp_configure_notify)(struct RofiViewState *state,
+                                 xcb_configure_notify_event_t *xce);
+   void (*temp_click_to_exit)(struct RofiViewState *state, xcb_window_t target);
+diff --git a/source/view.c b/source/view.c
+index c162e57..263cbb8 100644
+--- a/source/view.c
++++ b/source/view.c
+@@ -329,7 +329,7 @@ textbox *rofi_view_get_active_text(void) {
+ }
+
+ void rofi_view_cancel(RofiViewState *state) {
+-  if (state == NULL) {
++  if (state == NULL || state->closing) {
+     return;
+   }
+
+@@ -1040,6 +1040,9 @@ static void rofi_view_clipboard_callback(const char *clipboard_data,
+
+ static void rofi_view_trigger_global_action(KeyBindingAction action) {
+   RofiViewState *state = rofi_view_get_active();
++  if (state && state->closing) {
++    return;
++  }
+   switch (action) {
+   // Handling of paste
+   case PASTE_PRIMARY:
+@@ -1421,6 +1424,9 @@ gboolean rofi_view_check_action(RofiViewState *state, BindingsScope scope,
+
+ void rofi_view_trigger_action(RofiViewState *state, BindingsScope scope,
+                               guint action) {
++  if (state && state->closing) {
++    return;
++  }
+   rofi_view_set_user_timeout(NULL);
+   switch (scope) {
+   case SCOPE_GLOBAL:
+@@ -1461,7 +1467,7 @@ void rofi_view_trigger_action(RofiViewState *state, BindingsScope scope,
+ }
+
+ void rofi_view_handle_text(RofiViewState *state, const char *text) {
+-  if (state == NULL || state->text == NULL) {
++  if (state == NULL || state->closing || state->text == NULL) {
+     return;
+   }
+   if (textbox_append_text(state->text, text, strlen(text))) {
+@@ -1499,6 +1505,9 @@ static RofiCursorType rofi_view_resolve_cursor(RofiViewState *state, gint x,
+
+ void rofi_view_handle_mouse_motion(RofiViewState *state, gint x, gint y,
+                                    gboolean find_mouse_target) {
++  if (state->closing) {
++    return;
++  }
+   state->mouse.x = x;
+   state->mouse.y = y;
+
+@@ -1559,6 +1568,9 @@ static void rofi_quit_user_callback(RofiViewState *state) {
+
+ void rofi_view_maybe_update(RofiViewState *state) {
+   if (rofi_view_get_completed(state)) {
++    if (proxy->defer_finalize && proxy->defer_finalize(state)) {
++      return;
++    }
+     // Exec custom user commands
+     rofi_quit_user_callback(state);
+     // This menu is done.
+diff --git a/source/wayland/view.c b/source/wayland/view.c
+index 0662d49..1ab6081 100644
+--- a/source/wayland/view.c
++++ b/source/wayland/view.c
+@@ -77,6 +77,14 @@ static struct {
+   unsigned long long count;
+   /** redraw idle time. */
+   guint repaint_source;
++  /** Animation timings for the Wayland menu, in milliseconds. */
++  int fade_in_duration_ms;
++  gint64 fade_in_started_at;
++  int fade_out_duration_ms;
++  gint64 fade_out_started_at;
++  guint fade_source;
++  double opacity;
++  double fade_out_start_opacity;
+   /** Window fullscreen */
+   gboolean fullscreen;
+
+@@ -323,6 +331,73 @@ static void wayland_rofi_view_queue_redraw(void) {
+   }
+ }
+
++static double wayland_rofi_view_fade_out_progress(void) {
++  return (g_get_monotonic_time() - WlState.fade_out_started_at) /
++         (1000.0 * WlState.fade_out_duration_ms);
++}
++
++static gboolean wayland_rofi_view_fade_tick(G_GNUC_UNUSED gpointer data) {
++  wayland_rofi_view_queue_redraw();
++  return G_SOURCE_CONTINUE;
++}
++
++static double wayland_rofi_view_opacity(RofiViewState *state) {
++  if (state->closing) {
++    const double progress = MIN(1.0, wayland_rofi_view_fade_out_progress());
++    const double eased = progress * progress * (3.0 - 2.0 * progress);
++    return WlState.fade_out_start_opacity * (1.0 - eased);
++  }
++
++  if (WlState.fade_in_duration_ms > 0) {
++    const gint64 now = g_get_monotonic_time();
++    if (WlState.fade_in_started_at == 0) {
++      WlState.fade_in_started_at = now;
++      WlState.fade_source =
++          g_timeout_add(16, wayland_rofi_view_fade_tick, NULL);
++    }
++
++    const double progress = (now - WlState.fade_in_started_at) /
++                            (1000.0 * WlState.fade_in_duration_ms);
++    if (progress < 1.0) {
++      const double remaining = 1.0 - progress;
++      return 1.0 - 0.8 * remaining * remaining * remaining;
++    }
++
++    WlState.fade_in_duration_ms = 0;
++    g_clear_handle_id(&WlState.fade_source, g_source_remove);
++  }
++
++  return 1.0;
++}
++
++static gboolean wayland_rofi_view_defer_finalize(RofiViewState *state) {
++  if (!state->closing) {
++    if (WlState.fade_out_duration_ms == 0 || WlState.opacity == 0.0 ||
++        state->sw == NULL || g_strcmp0(mode_get_name(state->sw), "drun") != 0 ||
++        !(state->retv & (MENU_CANCEL | MENU_OK))) {
++      return FALSE;
++    }
++
++    state->closing = TRUE;
++    WlState.fade_in_duration_ms = 0;
++    WlState.fade_out_start_opacity = WlState.opacity;
++    WlState.fade_out_started_at = g_get_monotonic_time();
++    if (WlState.fade_source == 0) {
++      WlState.fade_source =
++          g_timeout_add(16, wayland_rofi_view_fade_tick, NULL);
++    }
++  }
++
++  if (wayland_rofi_view_fade_out_progress() >= 1.0) {
++    state->closing = FALSE;
++    g_clear_handle_id(&WlState.fade_source, g_source_remove);
++    return FALSE;
++  }
++
++  wayland_rofi_view_update(state, FALSE);
++  return TRUE;
++}
++
+ static void wayland___create_window(MenuFlags menu_flags) {
+
+   input_history_initialize();
+@@ -381,6 +456,10 @@ static void wayland___create_window(MenuFlags menu_flags) {
+   g_object_unref(p);
+
+   WlState.fullscreen = rofi_theme_get_boolean(WIDGET(win), "fullscreen", FALSE);
++  WlState.fade_in_duration_ms =
++      MAX(0, rofi_theme_get_integer(WIDGET(win), "fade-in-duration-ms", 0));
++  WlState.fade_out_duration_ms =
++      MAX(0, rofi_theme_get_integer(WIDGET(win), "fade-out-duration-ms", 0));
+
+   if (WlState.fullscreen) {
+     display_set_fullscreen_mode();
+@@ -460,11 +539,24 @@ static void wayland_rofi_view_update(RofiViewState *state, gboolean qr) {
+     g_debug("draw normal mode: surface=%dx%d", buffer_width, buffer_height);
+   }
+
+-  widget_draw(WIDGET(state->main_window), d);
++  const double opacity = wayland_rofi_view_opacity(state);
++  if (opacity < 1.0) {
++    cairo_save(d);
++    cairo_rectangle(d, 0, 0, state->width, state->height);
++    cairo_clip(d);
++    cairo_push_group(d);
++    widget_draw(WIDGET(state->main_window), d);
++    cairo_pop_group_to_source(d);
++    cairo_paint_with_alpha(d, opacity);
++    cairo_restore(d);
++  } else {
++    widget_draw(WIDGET(state->main_window), d);
++  }
+
+   TICK_N("widgets");
+   cairo_destroy(d);
+   display_surface_commit(surface);
++  WlState.opacity = opacity;
+
+   if (qr) {
+     wayland_rofi_view_queue_redraw();
+@@ -502,6 +594,7 @@ static void wayland_rofi_view_hide(void) { display_early_cleanup(); }
+
+ static void wayland_rofi_view_cleanup(void) {
+   g_debug("Cleanup.");
++  g_clear_handle_id(&WlState.fade_source, g_source_remove);
+   if (WlState.idle_timeout > 0) {
+     g_source_remove(WlState.idle_timeout);
+     WlState.idle_timeout = 0;
+@@ -552,6 +645,7 @@ static void wayland_rofi_view_get_menu_rect(int *x, int *y, int *w, int *h) {
+
+ static view_proxy view_ = {
+     .update = wayland_rofi_view_update,
++    .defer_finalize = wayland_rofi_view_defer_finalize,
+     .temp_configure_notify = NULL,
+     .temp_click_to_exit = NULL,
+     .frame_callback = wayland_rofi_view_frame_callback,
